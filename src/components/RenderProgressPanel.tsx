@@ -1,55 +1,40 @@
 import { useEffect, useRef, useState } from "react";
-import { ExternalLink, Play, RefreshCw } from "lucide-react";
+import { Download, Film, Music, Play, Square, X } from "lucide-react";
+import type { AspectRatio, ProjectV1 } from "../shared/schema.ts";
 import {
-  RenderJobSnapshotSchema,
-  type AspectRatio,
-  type RenderJobSnapshot,
-} from "../shared/schema.ts";
+  canExportVideoInBrowser,
+  exportProjectVideoInBrowser,
+  type BrowserExportProgress,
+  type BrowserExportResult,
+} from "../lib/browserVideoExport.ts";
+import { formatFileSize, type ProjectLocalMedia } from "../lib/localMediaStore.ts";
 
 interface RenderProgressPanelProps {
-  projectId: string;
+  project: ProjectV1;
+  localMedia: ProjectLocalMedia;
   aspect: AspectRatio;
   manifestHash: string;
-  sceneCount: number;
+  onSetBgm: (file: File | null) => void;
+  onSetBgmVolume: (volume: number) => void;
   onRenderCompleted: (aspect: AspectRatio, manifestHash: string) => void;
 }
 
-type ConnectionState = "connecting" | "live" | "reconnecting";
-
-const STATE_LABELS: Record<RenderJobSnapshot["state"], string> = {
-  idle: "Siap",
-  waiting_backend: "Menunggu Worker",
-  queued: "Dalam Antrean",
-  processing: "Merender",
-  completed: "Selesai",
-  failed: "Gagal",
-  cancelled: "Dibatalkan",
-};
-
-function isSafeExternalUrl(url: string | null): url is string {
-  if (!url) return false;
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
-  } catch {
-    return false;
-  }
-}
-
 export default function RenderProgressPanel({
-  projectId,
+  project,
+  localMedia,
   aspect,
   manifestHash,
-  sceneCount,
+  onSetBgm,
+  onSetBgmVolume,
   onRenderCompleted,
 }: RenderProgressPanelProps) {
-  const [job, setJob] = useState<RenderJobSnapshot | null>(null);
-  const [connState, setConnState] = useState<ConnectionState>("connecting");
-  const [backendConfigured, setBackendConfigured] = useState<boolean | null>(null);
-  const [isStarting, setIsStarting] = useState(false);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const notifiedJobRef = useRef<string | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<BrowserExportProgress | null>(null);
+  const [exportResult, setExportResult] = useState<BrowserExportResult | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const resultUrlRef = useRef<string | null>(null);
+  const bgmInputRef = useRef<HTMLInputElement | null>(null);
   const onCompletedRef = useRef(onRenderCompleted);
   const aspectRef = useRef(aspect);
   const manifestHashRef = useRef(manifestHash);
@@ -57,234 +42,253 @@ export default function RenderProgressPanel({
   aspectRef.current = aspect;
   manifestHashRef.current = manifestHash;
 
-  const applySnapshot = (next: RenderJobSnapshot) => {
-    setJob(next);
-    if (
-      next.state === "completed" &&
-      !next.is_stale &&
-      next.aspect === aspectRef.current &&
-      next.manifest_hash === manifestHashRef.current &&
-      notifiedJobRef.current !== next.job_id
-    ) {
-      notifiedJobRef.current = next.job_id;
-      onCompletedRef.current(next.aspect, next.manifest_hash);
-    }
-  };
+  const totalDurationSec = project.scenes.reduce((sum, s) => sum + s.duration_sec, 0);
+  const voCount = project.scenes.filter((s) => Boolean(localMedia.sceneAudios[s.id])).length;
+  const hasAnyAudio = voCount > 0 || Boolean(localMedia.bgm);
 
   useEffect(() => {
-    let active = true;
-    setJob(null);
-    setErrorMsg(null);
-    setConnState("connecting");
-    notifiedJobRef.current = null;
-
-    fetch("/api/render/config")
-      .then((res) => (res.ok ? res.json() : null))
-      .then((cfg) => {
-        if (active && cfg && typeof cfg.backendConfigured === "boolean") {
-          setBackendConfigured(cfg.backendConfigured);
-        }
-      })
-      .catch(() => {
-        // Ignore transient config read error
-      });
-
-    const source = new EventSource(
-      `/api/render/stream/${encodeURIComponent(projectId)}`
-    );
-
-    const handleStatus = (evt: MessageEvent) => {
-      try {
-        const parsed = RenderJobSnapshotSchema.safeParse(JSON.parse(evt.data));
-        if (active && parsed.success) {
-          applySnapshot(parsed.data);
-          setConnState("live");
-        }
-      } catch {
-        // Ignore malformed frame
-      }
-    };
-
-    const handleReady = () => {
-      if (active) setConnState("live");
-    };
-
-    source.addEventListener("render:status", handleStatus as EventListener);
-    source.addEventListener("render:ready", handleReady);
-    source.onopen = () => {
-      if (active) setConnState("live");
-    };
-    source.onerror = () => {
-      if (active) setConnState("reconnecting");
-    };
-
     return () => {
-      active = false;
-      source.close();
+      abortRef.current?.abort();
+      if (resultUrlRef.current) {
+        URL.revokeObjectURL(resultUrlRef.current);
+        resultUrlRef.current = null;
+      }
     };
-  }, [projectId]);
+  }, []);
 
-  const handleStartRender = async () => {
-    setErrorMsg(null);
-    setIsStarting(true);
+  useEffect(() => {
+    abortRef.current?.abort();
+    setIsExporting(false);
+    setExportProgress(null);
+    setExportError(null);
+    if (resultUrlRef.current) {
+      URL.revokeObjectURL(resultUrlRef.current);
+      resultUrlRef.current = null;
+    }
+    setExportResult(null);
+  }, [project.project_id]);
+
+  const handleBrowserExport = async () => {
+    setExportError(null);
+    if (resultUrlRef.current) {
+      URL.revokeObjectURL(resultUrlRef.current);
+      resultUrlRef.current = null;
+    }
+    setExportResult(null);
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setIsExporting(true);
+    setExportProgress({
+      pct: 0,
+      sceneIndex: 0,
+      totalScenes: project.scenes.length,
+      sceneBeat: project.scenes[0]?.beat ?? "",
+      elapsedSec: 0,
+      totalDurationSec,
+    });
+
     try {
-      const res = await fetch("/api/render/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          project_id: projectId,
-          aspect,
-          manifest_hash: manifestHash,
-          scene_count: sceneCount,
-          force: false,
-        }),
+      const res = await exportProjectVideoInBrowser({
+        project,
+        aspect,
+        localMedia,
+        signal: controller.signal,
+        onProgress: (p) => setExportProgress(p),
       });
-      const data = await res.json().catch(() => ({}));
-      if (typeof data.backendConfigured === "boolean") {
-        setBackendConfigured(data.backendConfigured);
+      resultUrlRef.current = res.url;
+      setExportResult(res);
+      onCompletedRef.current(aspectRef.current, manifestHashRef.current);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setExportProgress(null);
+      } else {
+        setExportError(err instanceof Error ? err.message : "Gagal mengekspor video.");
       }
-      if (!res.ok) {
-        setErrorMsg(data.error || "Gagal memulai render.");
-        return;
-      }
-      const parsed = RenderJobSnapshotSchema.safeParse(data.job);
-      if (parsed.success) {
-        applySnapshot(parsed.data);
-      }
-    } catch {
-      setErrorMsg("Tidak dapat terhubung ke server.");
     } finally {
-      setIsStarting(false);
+      setIsExporting(false);
+      abortRef.current = null;
     }
   };
 
-  const handleRefresh = async () => {
-    setErrorMsg(null);
-    setIsRefreshing(true);
-    try {
-      const res = await fetch(
-        `/api/render/status/${encodeURIComponent(projectId)}?aspect=${encodeURIComponent(aspect)}`
-      );
-      const data = await res.json().catch(() => ({}));
-      if (typeof data.backendConfigured === "boolean") {
-        setBackendConfigured(data.backendConfigured);
-      }
-      if (data.backendReachable === false) {
-        setErrorMsg("Backend render sedang tidak dapat dijangkau.");
-      }
-      const parsed = RenderJobSnapshotSchema.safeParse(data.job);
-      if (parsed.success) {
-        applySnapshot(parsed.data);
-      }
-    } catch {
-      setErrorMsg("Gagal menyegarkan status render.");
-    } finally {
-      setIsRefreshing(false);
-    }
+  const handleDownloadResult = () => {
+    if (!exportResult) return;
+    const link = document.createElement("a");
+    link.href = exportResult.url;
+    link.download = exportResult.filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
   };
 
-  const isActive = job?.state === "queued" || job?.state === "processing";
-  const pct = job ? Math.round(job.progress_pct) : 0;
-  const stateLabel = job ? STATE_LABELS[job.state] : "Siap";
-  const barColor =
-    job?.state === "completed"
-      ? "bg-emerald-400"
-      : job?.state === "failed" || job?.state === "cancelled"
-        ? "bg-red-400"
-        : "bg-[#F59E0B]";
+  const supported = canExportVideoInBrowser();
 
   return (
     <div className="rounded-lg border border-[#222630] bg-[#13151A] p-3 space-y-2.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-medium text-[#E5E7EB]">
-          Progress Render Langsung
+        <span className="flex items-center gap-1.5 text-[11px] font-medium text-[#E5E7EB]">
+          <Film className="h-3.5 w-3.5 text-[#F59E0B]" />
+          Ekspor Video Langsung
         </span>
-        <span className="text-[10px] text-[#7C8598] whitespace-nowrap">
-          {connState === "live"
-            ? "SSE aktif"
-            : connState === "reconnecting"
-              ? "Menyambung..."
-              : "Menghubungkan..."}
+        <span className="font-mono text-[10px] tabular-nums text-[#8E96A8]">
+          {aspect} HD · {totalDurationSec}s
         </span>
       </div>
 
-      {job && (
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-2 text-[11px]">
-            <span
-              className={`font-medium ${
-                job.state === "completed"
-                  ? "text-emerald-400"
-                  : job.state === "failed"
-                    ? "text-red-400"
-                    : job.state === "processing" || job.state === "queued"
-                      ? "text-[#F59E0B]"
-                      : "text-[#9BA3B4]"
-              }`}
-            >
-              {stateLabel}
-              {job.total_scenes > 0
-                ? ` · ${job.completed_scenes}/${job.total_scenes} adegan`
-                : ""}
+      {/* Compact Global BGM Picker */}
+      <div className="rounded-md border border-[#222630] bg-[#0C0D10] px-2.5 py-2 space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex min-w-0 items-center gap-1.5 text-[10px] text-[#9BA3B4]">
+            <Music className="h-3 w-3 shrink-0 text-[#F59E0B]" />
+            <span className="truncate">
+              {localMedia.bgm ? localMedia.bgm.name : "Musik Latar (BGM opsional)"}
             </span>
-            <span className="font-mono tabular-nums text-[#E5E7EB]">{pct}%</span>
-          </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#222630]">
-            <div
-              className={`h-full transition-all duration-300 ${barColor}`}
-              style={{ width: `${pct}%` }}
+          </span>
+          <div className="flex items-center gap-1 shrink-0">
+            <input
+              ref={bgmInputRef}
+              type="file"
+              accept="audio/*"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0] ?? null;
+                if (file) onSetBgm(file);
+                e.target.value = "";
+              }}
             />
-          </div>
-          <p className="truncate text-[10px] text-[#8E96A8]">
-            {job.stage_label || "Menunggu pembaruan dari worker"}
-          </p>
-          {job.error_message && (
-            <p className="text-[10px] leading-snug text-red-400">{job.error_message}</p>
-          )}
-          {isSafeExternalUrl(job.output_url) && (
-            <a
-              href={job.output_url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-[11px] font-medium text-[#FCD34D] hover:underline"
+            <button
+              type="button"
+              onClick={() => bgmInputRef.current?.click()}
+              className="rounded border border-[#2A2E3A] px-2 py-0.5 text-[10px] font-medium text-[#E5E7EB] hover:bg-[#191D26] whitespace-nowrap"
             >
-              <ExternalLink className="h-3 w-3" />
-              Buka Hasil Render
-            </a>
-          )}
+              {localMedia.bgm ? "Ganti" : "Upload"}
+            </button>
+            {localMedia.bgm && (
+              <button
+                type="button"
+                aria-label="Hapus BGM"
+                onClick={() => onSetBgm(null)}
+                className="rounded p-0.5 text-[#8E96A8] hover:text-red-400"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
         </div>
-      )}
+        {localMedia.bgm && (
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] text-[#7C8598] shrink-0">Volume</span>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.02}
+              aria-label="Volume musik latar"
+              value={localMedia.bgmVolume}
+              onChange={(e) => onSetBgmVolume(Number(e.target.value))}
+              className="w-full accent-[#F59E0B]"
+            />
+            <span className="w-7 text-right font-mono text-[10px] tabular-nums text-[#C5CCD8]">
+              {Math.round(localMedia.bgmVolume * 100)}%
+            </span>
+          </div>
+        )}
+      </div>
 
-      {!job && backendConfigured === false && (
-        <p className="text-[10px] leading-snug text-[#7C8598]">
-          Siap menerima update SSE. Atur <span className="font-mono text-[#C5CCD8]">RENDER_BACKEND_URL</span> &{" "}
-          <span className="font-mono text-[#C5CCD8]">RENDER_WEBHOOK_SECRET</span> di Secrets untuk terhubung ke worker.
+      {!supported && (
+        <p className="text-[10px] leading-snug text-red-400">
+          Browser ini tidak mendukung perekaman video otomatis. Gunakan Chrome atau Safari terbaru.
         </p>
       )}
 
-      {errorMsg && (
-        <p className="text-[10px] leading-snug text-red-400">{errorMsg}</p>
+      {isExporting && exportProgress && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="truncate font-medium text-[#F59E0B]">
+              Adegan {exportProgress.sceneIndex + 1}/{exportProgress.totalScenes} · {exportProgress.sceneBeat}
+            </span>
+            <span className="font-mono tabular-nums text-[#E5E7EB]">
+              {exportProgress.pct}%
+            </span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#222630]">
+            <div
+              className="h-full bg-[#F59E0B] transition-all duration-150"
+              style={{ width: `${exportProgress.pct}%` }}
+            />
+          </div>
+          <p className="font-mono text-[10px] tabular-nums text-[#8E96A8]">
+            {exportProgress.elapsedSec.toFixed(1)}s / {exportProgress.totalDurationSec}s
+            {hasAnyAudio ? " · mencampur audio" : " · tanpa audio"}
+          </p>
+        </div>
       )}
 
-      <div className="grid grid-cols-2 gap-1.5">
-        <button
-          type="button"
-          onClick={handleStartRender}
-          disabled={isStarting || isActive}
-          className="flex items-center justify-center gap-1 rounded-md bg-[#F59E0B] py-1.5 text-[11px] font-semibold text-[#0C0D10] hover:bg-[#FBBF24] disabled:opacity-45 transition-colors whitespace-nowrap"
-        >
-          <Play className="h-3 w-3" />
-          {isStarting ? "Mengirim..." : isActive ? "Berjalan" : "Mulai Render"}
-        </button>
-        <button
-          type="button"
-          onClick={handleRefresh}
-          disabled={isRefreshing}
-          className="flex items-center justify-center gap-1 rounded-md border border-[#2A2E3A] py-1.5 text-[11px] font-medium text-[#E5E7EB] hover:bg-[#191D26] disabled:opacity-45 transition-colors whitespace-nowrap"
-        >
-          <RefreshCw className={`h-3 w-3 ${isRefreshing ? "animate-spin" : ""}`} />
-          Segarkan
-        </button>
+      {!isExporting && !exportResult && (
+        <p className="text-[10px] leading-snug text-[#8E96A8]">
+          {hasAnyAudio
+            ? `Audio siap: ${voCount} VO adegan${localMedia.bgm ? " + BGM (auto-duck)" : ""}.`
+            : "Tanpa file audio — upload VO adegan atau BGM jika ingin video bersuara."}
+        </p>
+      )}
+
+      {exportResult && !isExporting && (
+        <div className="space-y-2">
+          <video
+            src={exportResult.url}
+            controls
+            playsInline
+            className="max-h-[150px] w-full rounded-md border border-[#262A34] bg-[#0C0D10]"
+          />
+          <div className="flex items-center justify-between gap-2 text-[10px] text-[#9BA3B4] tabular-nums">
+            <span className="truncate text-emerald-400 font-medium">
+              Selesai · {exportResult.extension.toUpperCase()}
+              {exportResult.hasAudio ? " + Audio" : ""}
+            </span>
+            <span className="font-mono">
+              {formatFileSize(exportResult.sizeBytes)} · {exportResult.durationSec}s
+            </span>
+          </div>
+        </div>
+      )}
+
+      {exportError && (
+        <p className="text-[10px] leading-snug text-red-400">{exportError}</p>
+      )}
+
+      <div className="flex gap-1.5">
+        {isExporting ? (
+          <button
+            type="button"
+            onClick={() => abortRef.current?.abort()}
+            className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-red-500/40 bg-red-500/10 py-1.5 text-[11px] font-medium text-red-300 hover:bg-red-500/20 transition-colors whitespace-nowrap"
+          >
+            <Square className="h-3 w-3" />
+            Batal Render
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              disabled={!supported}
+              onClick={handleBrowserExport}
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-md bg-[#F59E0B] py-1.5 text-[11px] font-semibold text-[#0C0D10] hover:bg-[#FBBF24] disabled:opacity-45 transition-colors whitespace-nowrap"
+            >
+              <Play className="h-3 w-3" />
+              {exportResult ? "Render Ulang" : "Ekspor Video"}
+            </button>
+            {exportResult && (
+              <button
+                type="button"
+                onClick={handleDownloadResult}
+                className="flex items-center justify-center gap-1 rounded-md border border-[#343A4A] bg-[#191D26] px-2.5 py-1.5 text-[11px] font-medium text-[#F4F5F7] hover:bg-[#242936] transition-colors whitespace-nowrap"
+              >
+                <Download className="h-3 w-3 text-[#F59E0B]" />
+                Unduh
+              </button>
+            )}
+          </>
+        )}
       </div>
     </div>
   );

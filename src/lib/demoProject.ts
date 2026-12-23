@@ -133,8 +133,24 @@ export function createStarterProject(): ProjectV1 {
     export_presets: {
       active_aspect: "9:16",
       presets: {
-        "9:16": { aspect: "9:16", fps: 30, crf: 20, subtitle_highlight_hex: "#F59E0B" },
-        "16:9": { aspect: "16:9", fps: 30, crf: 20, subtitle_highlight_hex: "#F59E0B" },
+        "9:16": {
+          aspect: "9:16",
+          fps: 30,
+          crf: 20,
+          subtitle_highlight_hex: "#F59E0B",
+          subtitle_text_hex: "#FFFFFF",
+          subtitle_scale: 1,
+          subtitle_bottom_pct: 23,
+        },
+        "16:9": {
+          aspect: "16:9",
+          fps: 30,
+          crf: 20,
+          subtitle_highlight_hex: "#F59E0B",
+          subtitle_text_hex: "#FFFFFF",
+          subtitle_scale: 1,
+          subtitle_bottom_pct: 10,
+        },
       },
     },
     last_rendered_manifest: { "9:16": null, "16:9": null },

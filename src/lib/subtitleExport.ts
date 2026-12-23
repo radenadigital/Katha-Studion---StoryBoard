@@ -1,4 +1,9 @@
-import type { AspectRatio, MetadataPack, ProjectV1 } from "../shared/schema.ts";
+import {
+  getResolvedSubtitleStyle,
+  type AspectRatio,
+  type MetadataPack,
+  type ProjectV1,
+} from "../shared/schema.ts";
 
 function formatAssTime(sec: number): string {
   const clamped = Math.max(0, sec);
@@ -41,10 +46,16 @@ export function generateAssFromProject(
   const isVertical = aspect === "9:16";
   const playResX = isVertical ? 1080 : 1920;
   const playResY = isVertical ? 1920 : 1080;
-  const fontSize = isVertical ? 66 : 46;
-  const marginV = isVertical ? 360 : 96;
+  const subStyle = getResolvedSubtitleStyle(
+    project.export_presets.presets[aspect],
+    aspect
+  );
+  const baseFontSize = isVertical ? 66 : 46;
+  const fontSize = Math.round(baseFontSize * subStyle.scale);
+  const marginV = Math.round((subStyle.bottomPct / 100) * playResY);
   const maxWords = isVertical ? 3 : 6;
-  const highlightHex = project.export_presets.presets[aspect].subtitle_highlight_hex || "#F59E0B";
+  const primaryAss = hexToAssBgr(subStyle.textHex);
+  const highlightAss = hexToAssBgr(subStyle.highlightHex);
 
   const header = `[Script Info]
 Title: ${escapeAssText(project.title)}
@@ -56,7 +67,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Montserrat,${fontSize},&H00FFFFFF&,${hexToAssBgr(highlightHex)},&H000C0D10&,&H80000000&,-1,0,0,0,100,100,0,0,1,4,2,2,80,80,${marginV},1
+Style: Default,Montserrat,${fontSize},${primaryAss},${highlightAss},&H000C0D10&,&H80000000&,-1,0,0,0,100,100,0,0,1,4,2,2,80,80,${marginV},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`;
@@ -78,7 +89,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
         const formattedText = chunk
           .map((item, idx) =>
             idx === activeIdx
-              ? `{\\c${hexToAssBgr(highlightHex)}}${escapeAssText(item.w)}{\\c&H00FFFFFF&}`
+              ? `{\\c${highlightAss}}${escapeAssText(item.w)}{\\c${primaryAss}}`
               : escapeAssText(item.w)
           )
           .join(" ");

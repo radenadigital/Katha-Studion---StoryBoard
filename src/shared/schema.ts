@@ -63,8 +63,31 @@ export const ExportPresetSchema = z.object({
   fps: z.number().int().min(24).max(60).default(30),
   crf: z.number().int().min(16).max(28).default(20),
   subtitle_highlight_hex: z.string().default("#F59E0B"),
+  subtitle_text_hex: z.string().default("#FFFFFF"),
+  subtitle_scale: z.number().min(0.7).max(1.5).default(1),
+  subtitle_bottom_pct: z.number().min(5).max(48).optional(),
 });
 export type ExportPreset = z.infer<typeof ExportPresetSchema>;
+
+export interface ResolvedSubtitleStyle {
+  highlightHex: string;
+  textHex: string;
+  scale: number;
+  bottomPct: number;
+}
+
+export function getResolvedSubtitleStyle(
+  preset: ExportPreset,
+  aspect: AspectRatio
+): ResolvedSubtitleStyle {
+  const defaultBottom = aspect === "9:16" ? 23 : 10;
+  return {
+    highlightHex: preset.subtitle_highlight_hex || "#F59E0B",
+    textHex: preset.subtitle_text_hex || "#FFFFFF",
+    scale: Math.min(1.5, Math.max(0.7, preset.subtitle_scale ?? 1)),
+    bottomPct: Math.min(48, Math.max(5, preset.subtitle_bottom_pct ?? defaultBottom)),
+  };
+}
 
 export const PlatformMetadataSchema = z.object({
   title: z.string(),

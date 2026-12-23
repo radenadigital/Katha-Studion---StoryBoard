@@ -7,16 +7,23 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import StoryboardWorkspace from "./components/StoryboardWorkspace.tsx";
 import CharacterBibleView from "./components/CharacterBibleView.tsx";
 import DistributionView from "./components/DistributionView.tsx";
-import CodeFixesView from "./components/CodeFixesView.tsx";
 import NewStoryModal from "./components/NewStoryModal.tsx";
 import { createStarterProject } from "./lib/demoProject.ts";
+import {
+  createEmptyProjectLocalMedia,
+  createLocalMediaEntry,
+  revokeMediaEntry,
+  revokeProjectLocalMedia,
+  type LocalMediaKind,
+  type ProjectLocalMedia,
+} from "./lib/localMediaStore.ts";
 import {
   ProjectV1Schema,
   computeSceneRenderHash,
   type ProjectV1,
 } from "./shared/schema.ts";
 
-type StudioTab = "storyboard" | "characters" | "distribution" | "fixes";
+type StudioTab = "storyboard" | "characters" | "distribution";
 
 interface ProjectHistory {
   past: ProjectV1[];
@@ -28,7 +35,6 @@ const COALESCE_WINDOW_MS = 450;
 
 const STORAGE_PROJECTS_KEY = "katha_studio_projects_v1";
 const STORAGE_ACTIVE_KEY = "katha_studio_active_project_v1";
-const STORAGE_FIXES_KEY = "katha_studio_checked_fixes_v1";
 
 function loadInitialProjects(): ProjectV1[] {
   try {
@@ -57,24 +63,10 @@ function loadInitialProjects(): ProjectV1[] {
   return [createStarterProject()];
 }
 
-function loadCheckedFixes(): string[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_FIXES_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed.filter((x) => typeof x === "string");
-    }
-  } catch {
-    // Ignore storage read errors
-  }
-  return [];
-}
-
 const NAV_TABS: Array<{ id: StudioTab; label: string }> = [
   { id: "storyboard", label: "Storyboard" },
   { id: "characters", label: "Karakter" },
   { id: "distribution", label: "Distribusi" },
-  { id: "fixes", label: "Perbaikan Kode" },
 ];
 
 export default function App() {
@@ -89,12 +81,17 @@ export default function App() {
     return projects[0]?.project_id ?? "";
   });
   const [activeTab, setActiveTab] = useState<StudioTab>("storyboard");
-  const [checkedFixIds, setCheckedFixIds] = useState<string[]>(loadCheckedFixes);
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
   const [historyByProject, setHistoryByProject] = useState<Record<string, ProjectHistory>>({});
+  const [localMediaByProject, setLocalMediaByProject] = useState<
+    Record<string, ProjectLocalMedia>
+  >({});
+
   const lastEditMetaRef = useRef<{ projectId: string; at: number } | null>(null);
   const projectsRef = useRef<ProjectV1[]>(projects);
+  const localMediaRef = useRef<Record<string, ProjectLocalMedia>>(localMediaByProject);
   projectsRef.current = projects;
+  localMediaRef.current = localMediaByProject;
 
   const activeProject =
     projects.find((p) => p.project_id === activeProjectId) ?? projects[0];
@@ -102,6 +99,14 @@ export default function App() {
     past: [],
     future: [],
   };
+  const activeLocalMedia =
+    localMediaByProject[activeProject.project_id] ?? createEmptyProjectLocalMedia();
+
+  useEffect(() => {
+    return () => {
+      Object.values(localMediaRef.current).forEach(revokeProjectLocalMedia);
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -119,14 +124,6 @@ export default function App() {
       // Ignore
     }
   }, [activeProject]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_FIXES_KEY, JSON.stringify(checkedFixIds));
-    } catch {
-      // Ignore
-    }
-  }, [checkedFixIds]);
 
   const handleUpdateProject = useCallback(
     (updater: (prev: ProjectV1) => ProjectV1) => {
@@ -172,6 +169,101 @@ export default function App() {
       setProjects((prevList) =>
         prevList.map((p) => (p.project_id === targetId ? updatedProject : p))
       );
+    },
+    [activeProject.project_id]
+  );
+
+  const handleSetSceneVisual = useCallback(
+    (sceneId: string, file: File | null) => {
+      const targetId = activeProject.project_id;
+      setLocalMediaByProject((prevMap) => {
+        const existing = prevMap[targetId] ?? createEmptyProjectLocalMedia();
+        revokeMediaEntry(existing.sceneVisuals[sceneId]);
+        const nextVisuals = { ...existing.sceneVisuals };
+        if (file) {
+          const kind: LocalMediaKind = file.type.startsWith("video/") ? "video" : "image";
+          nextVisuals[sceneId] = createLocalMediaEntry(file, kind);
+        } else {
+          delete nextVisuals[sceneId];
+        }
+        return {
+          ...prevMap,
+          [targetId]: { ...existing, sceneVisuals: nextVisuals },
+        };
+      });
+
+      if (file) {
+        const isVideo = file.type.startsWith("video/");
+        handleUpdateProject((prev) => ({
+          ...prev,
+          scenes: prev.scenes.map((sc) =>
+            sc.id === sceneId
+              ? {
+                  ...sc,
+                  visual: {
+                    ...sc.visual,
+                    mode: isVideo ? "video_clip" : "ken_burns",
+                  },
+                  asset_status: "ready" as const,
+                }
+              : sc
+          ),
+        }));
+      }
+    },
+    [activeProject.project_id, handleUpdateProject]
+  );
+
+  const handleSetSceneAudio = useCallback(
+    (sceneId: string, file: File | null) => {
+      const targetId = activeProject.project_id;
+      setLocalMediaByProject((prevMap) => {
+        const existing = prevMap[targetId] ?? createEmptyProjectLocalMedia();
+        revokeMediaEntry(existing.sceneAudios[sceneId]);
+        const nextAudios = { ...existing.sceneAudios };
+        if (file) {
+          nextAudios[sceneId] = createLocalMediaEntry(file, "audio");
+        } else {
+          delete nextAudios[sceneId];
+        }
+        return {
+          ...prevMap,
+          [targetId]: { ...existing, sceneAudios: nextAudios },
+        };
+      });
+    },
+    [activeProject.project_id]
+  );
+
+  const handleSetBgm = useCallback(
+    (file: File | null) => {
+      const targetId = activeProject.project_id;
+      setLocalMediaByProject((prevMap) => {
+        const existing = prevMap[targetId] ?? createEmptyProjectLocalMedia();
+        revokeMediaEntry(existing.bgm);
+        return {
+          ...prevMap,
+          [targetId]: {
+            ...existing,
+            bgm: file ? createLocalMediaEntry(file, "audio") : null,
+          },
+        };
+      });
+    },
+    [activeProject.project_id]
+  );
+
+  const handleSetBgmVolume = useCallback(
+    (volume: number) => {
+      const targetId = activeProject.project_id;
+      const clamped = Math.min(1, Math.max(0, volume));
+      setLocalMediaByProject((prevMap) => {
+        const existing = prevMap[targetId] ?? createEmptyProjectLocalMedia();
+        return {
+          ...prevMap,
+          [targetId]: { ...existing, bgmVolume: clamped },
+        };
+      });
     },
     [activeProject.project_id]
   );
@@ -282,6 +374,12 @@ export default function App() {
       delete next[projectId];
       return next;
     });
+    setLocalMediaByProject((mediaMap) => {
+      revokeProjectLocalMedia(mediaMap[projectId]);
+      const next = { ...mediaMap };
+      delete next[projectId];
+      return next;
+    });
     if (activeProject.project_id === projectId) {
       setActiveProjectId(remaining[0].project_id);
     }
@@ -300,22 +398,21 @@ export default function App() {
     setActiveTab("storyboard");
   };
 
-  const handleToggleFix = (id: string) => {
-    setCheckedFixIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
-  };
-
   return (
-    <div className="min-h-screen bg-[#0C0D10] text-[#F4F5F7]">
+    <div className="flex min-h-screen flex-col bg-[#0C0D10] text-[#F4F5F7]">
       {/* Strict 3-Zone Top Bar */}
       <header className="sticky top-0 z-40 flex h-[57px] items-center justify-between gap-8 border-b border-[#262A34] bg-[#0C0D10]/95 px-6 backdrop-blur-md">
         <button
           type="button"
           onClick={() => setActiveTab("storyboard")}
-          className="font-display text-base font-bold tracking-tight text-[#F4F5F7] whitespace-nowrap shrink-0"
+          className="flex flex-col items-start text-left leading-none whitespace-nowrap shrink-0"
         >
-          Katha Studio
+          <span className="font-display text-[15px] font-bold tracking-tight text-[#F4F5F7]">
+            Skena Studio
+          </span>
+          <span className="mt-1 text-[10px] font-medium tracking-wide text-[#8E96A8]">
+            Dari naskah ke video siap tayang
+          </span>
         </button>
 
         <nav className="flex items-center gap-6 overflow-x-auto text-sm font-medium">
@@ -348,43 +445,64 @@ export default function App() {
       </header>
 
       {/* Active Studio View */}
-      {activeTab === "storyboard" && (
-        <StoryboardWorkspace
-          project={activeProject}
-          allProjects={projects}
-          onSwitchProject={setActiveProjectId}
-          onUpdateProject={handleUpdateProject}
-          onDuplicateProject={handleDuplicateProject}
-          onDeleteProject={handleDeleteProject}
-          canUndo={activeHistory.past.length > 0}
-          canRedo={activeHistory.future.length > 0}
-          onUndo={handleUndo}
-          onRedo={handleRedo}
-        />
-      )}
+      <div className="flex-1">
+        {activeTab === "storyboard" && (
+          <StoryboardWorkspace
+            project={activeProject}
+            allProjects={projects}
+            localMedia={activeLocalMedia}
+            onSetSceneVisual={handleSetSceneVisual}
+            onSetSceneAudio={handleSetSceneAudio}
+            onSetBgm={handleSetBgm}
+            onSetBgmVolume={handleSetBgmVolume}
+            onSwitchProject={setActiveProjectId}
+            onUpdateProject={handleUpdateProject}
+            onDuplicateProject={handleDuplicateProject}
+            onDeleteProject={handleDeleteProject}
+            canUndo={activeHistory.past.length > 0}
+            canRedo={activeHistory.future.length > 0}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+          />
+        )}
 
-      {activeTab === "characters" && (
-        <CharacterBibleView
-          project={activeProject}
-          onUpdateProject={handleUpdateProject}
-        />
-      )}
+        {activeTab === "characters" && (
+          <CharacterBibleView
+            project={activeProject}
+            onUpdateProject={handleUpdateProject}
+          />
+        )}
 
-      {activeTab === "distribution" && (
-        <DistributionView
-          project={activeProject}
-          onUpdateProject={handleUpdateProject}
-          onReplaceProject={handleReplaceProject}
-        />
-      )}
+        {activeTab === "distribution" && (
+          <DistributionView
+            project={activeProject}
+            onUpdateProject={handleUpdateProject}
+            onReplaceProject={handleReplaceProject}
+          />
+        )}
+      </div>
 
-      {activeTab === "fixes" && (
-        <CodeFixesView
-          checkedFixIds={checkedFixIds}
-          onToggleFix={handleToggleFix}
-          onResetProgress={() => setCheckedFixIds([])}
-        />
-      )}
+      {/* Brand Attribution Footer */}
+      <footer className="border-t border-[#1E222B] bg-[#0A0B0E] px-6 py-2.5 text-[11px] text-[#7C8598]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[#8E96A8]">
+            Skena Studio · Dari naskah ke video siap tayang
+          </span>
+          <span>
+            Powered By{" "}
+            <a
+              href="https://mesindigital.web.id"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-[#C5CCD8] hover:text-[#F59E0B] transition-colors"
+            >
+              Radena Digital (mesindigital.web.id)
+            </a>
+            <span className="mx-1.5 text-[#3B4252]">|</span>
+            <span>Your Alternative Digital Solutions</span>
+          </span>
+        </div>
+      </footer>
 
       <NewStoryModal
         isOpen={isNewModalOpen}

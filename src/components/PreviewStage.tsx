@@ -8,12 +8,19 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import type { AspectRatio, ProjectV1, Scene } from "../shared/schema.ts";
+import {
+  getResolvedSubtitleStyle,
+  type AspectRatio,
+  type ProjectV1,
+  type Scene,
+} from "../shared/schema.ts";
+import type { ProjectLocalMedia } from "../lib/localMediaStore.ts";
 
 export type SafeZoneOverlay = "none" | "tiktok" | "reels" | "shorts";
 
 interface PreviewStageProps {
   project: ProjectV1;
+  localMedia: ProjectLocalMedia;
   activeSceneIndex: number;
   onSelectSceneIndex: (index: number) => void;
   aspect: AspectRatio;
@@ -38,6 +45,7 @@ function formatTimecode(sec: number): string {
 
 export default function PreviewStage({
   project,
+  localMedia,
   activeSceneIndex,
   onSelectSceneIndex,
   aspect,
@@ -60,10 +68,16 @@ export default function PreviewStage({
   const lastSpokenRef = useRef<string | null>(null);
   const elapsedRef = useRef(0);
   const pendingScrubElapsedRef = useRef<number | null>(null);
+  const videoElRef = useRef<HTMLVideoElement | null>(null);
+  const voAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const bgmAudioElRef = useRef<HTMLAudioElement | null>(null);
 
   const scenes = project.scenes;
   const safeIndex = Math.min(Math.max(0, activeSceneIndex), Math.max(0, scenes.length - 1));
   const activeScene = scenes[safeIndex];
+  const uploadedVisual = activeScene ? localMedia.sceneVisuals[activeScene.id] : undefined;
+  const uploadedVo = activeScene ? localMedia.sceneAudios[activeScene.id] : undefined;
+  const uploadedBgm = localMedia.bgm;
 
   const totalDuration = useMemo(
     () => scenes.reduce((sum, s) => sum + s.duration_sec, 0),
@@ -88,7 +102,32 @@ export default function PreviewStage({
     elapsedRef.current = nextElapsed;
     setSceneElapsed(nextElapsed);
     lastSpokenRef.current = null;
+    if (videoElRef.current) {
+      try {
+        videoElRef.current.currentTime = nextElapsed;
+      } catch {
+        // Ignore seek errors before metadata loads
+      }
+    }
+    if (voAudioElRef.current) {
+      try {
+        voAudioElRef.current.currentTime = nextElapsed;
+      } catch {
+        // Ignore seek errors
+      }
+    }
   }, [safeIndex, project.project_id]);
+
+  // Sync uploaded video clip play/pause
+  useEffect(() => {
+    const vid = videoElRef.current;
+    if (!vid || uploadedVisual?.kind !== "video") return;
+    if (isPlaying) {
+      vid.play().catch(() => {});
+    } else {
+      vid.pause();
+    }
+  }, [isPlaying, uploadedVisual?.url, uploadedVisual?.kind]);
 
   // Playback loop via requestAnimationFrame (no side-effects inside state updaters)
   useEffect(() => {
@@ -132,8 +171,22 @@ export default function PreviewStage({
     }
   }, [voicePreview]);
 
-  // Browser TTS preview (enabled by default, manually toggleable)
+  // Sync uploaded VO audio file OR fall back to browser TTS preview
   useEffect(() => {
+    const voEl = voAudioElRef.current;
+    if (uploadedVo && voEl) {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+      lastSpokenRef.current = null;
+      if (isPlaying && voicePreview) {
+        voEl.play().catch(() => {});
+      } else {
+        voEl.pause();
+      }
+      return;
+    }
+
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
     if (!isPlaying || !voicePreview || !activeScene) {
       lastSpokenRef.current = null;
@@ -156,7 +209,27 @@ export default function PreviewStage({
     }
     utter.rate = 1.02;
     window.speechSynthesis.speak(utter);
-  }, [isPlaying, voicePreview, activeScene, project.project_id, project.language]);
+  }, [
+    isPlaying,
+    voicePreview,
+    activeScene,
+    project.project_id,
+    project.language,
+    uploadedVo,
+  ]);
+
+  // Sync uploaded global BGM with automatic ducking during VO playback
+  useEffect(() => {
+    const bgmEl = bgmAudioElRef.current;
+    if (!bgmEl || !uploadedBgm) return;
+    const baseVol = Math.max(0, Math.min(1, localMedia.bgmVolume));
+    bgmEl.volume = uploadedVo ? baseVol * 0.35 : baseVol;
+    if (isPlaying && voicePreview) {
+      bgmEl.play().catch(() => {});
+    } else {
+      bgmEl.pause();
+    }
+  }, [isPlaying, voicePreview, uploadedBgm, uploadedVo, localMedia.bgmVolume]);
 
   useEffect(() => {
     return () => {
@@ -186,10 +259,15 @@ export default function PreviewStage({
   const chunkStart = Math.floor(activeWordIdx / maxWords) * maxWords;
   const visibleChunk = words.slice(chunkStart, chunkStart + maxWords);
 
-  const highlightHex =
-    project.export_presets.presets[aspect].subtitle_highlight_hex || "#F59E0B";
-  const imageUrl = activeScene.visual.image_url;
-  const showImage = Boolean(imageUrl && !failedImages[imageUrl]);
+  const subStyle = getResolvedSubtitleStyle(
+    project.export_presets.presets[aspect],
+    aspect
+  );
+  const displayVisualUrl = uploadedVisual?.url ?? activeScene.visual.image_url;
+  const isUploadedVideo = uploadedVisual?.kind === "video";
+  const showImage = Boolean(
+    !isUploadedVideo && displayVisualUrl && !failedImages[displayVisualUrl]
+  );
   const motionName = MOTION_KEYFRAME_MAP[activeScene.visual.motion];
 
   const handleTogglePlay = () => {
@@ -200,6 +278,13 @@ export default function PreviewStage({
     ) {
       elapsedRef.current = 0;
       setSceneElapsed(0);
+      if (bgmAudioElRef.current) {
+        try {
+          bgmAudioElRef.current.currentTime = 0;
+        } catch {
+          // Ignore
+        }
+      }
       if (safeIndex !== 0) {
         pendingScrubElapsedRef.current = 0;
         onSelectSceneIndex(0);
@@ -216,6 +301,20 @@ export default function PreviewStage({
         elapsedRef.current = localSec;
         setSceneElapsed(localSec);
         lastSpokenRef.current = null;
+        if (videoElRef.current && uploadedVisual?.kind === "video" && i === safeIndex) {
+          try {
+            videoElRef.current.currentTime = localSec;
+          } catch {
+            // Ignore
+          }
+        }
+        if (voAudioElRef.current && i === safeIndex) {
+          try {
+            voAudioElRef.current.currentTime = localSec;
+          } catch {
+            // Ignore
+          }
+        }
         if (i !== safeIndex) {
           pendingScrubElapsedRef.current = localSec;
           onSelectSceneIndex(i);
@@ -230,8 +329,25 @@ export default function PreviewStage({
       ? "aspect-[9/16] h-[460px] xl:h-[520px] max-w-full"
       : "aspect-[16/9] w-full max-w-[660px]";
 
+  const baseSubtitlePx = aspect === "9:16" ? 19 : 22;
+  const computedSubtitlePx = Math.round(baseSubtitlePx * subStyle.scale);
+
   return (
     <div className="flex h-full flex-col justify-between gap-4 p-5">
+      {/* Hidden audio elements for uploaded VO & BGM preview */}
+      {uploadedVo && (
+        <audio ref={voAudioElRef} src={uploadedVo.url} preload="auto" className="hidden" />
+      )}
+      {uploadedBgm && (
+        <audio
+          ref={bgmAudioElRef}
+          src={uploadedBgm.url}
+          loop
+          preload="auto"
+          className="hidden"
+        />
+      )}
+
       {/* Stage Controls Row */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-1 rounded-lg bg-[#161920] p-1 border border-[#262A34]">
@@ -281,15 +397,25 @@ export default function PreviewStage({
         <div
           className={`relative overflow-hidden rounded-xl border border-[#2C313E] bg-[#08090C] shadow-2xl transition-all duration-200 ${frameSizeClass}`}
         >
-          {/* Visual Layer with Ken Burns motion */}
-          {showImage && imageUrl ? (
+          {/* Visual Layer: uploaded video clip, uploaded/starter image, or gradient card */}
+          {isUploadedVideo && uploadedVisual ? (
+            <video
+              ref={videoElRef}
+              key={uploadedVisual.url}
+              src={uploadedVisual.url}
+              muted
+              loop
+              playsInline
+              className="h-full w-full object-cover select-none"
+            />
+          ) : showImage && displayVisualUrl ? (
             <img
-              key={`${activeScene.id}-${activeScene.visual.motion}-${isPlaying}`}
-              src={imageUrl}
+              key={`${activeScene.id}-${displayVisualUrl}-${activeScene.visual.motion}-${isPlaying}`}
+              src={displayVisualUrl}
               alt={activeScene.visual.prompt}
               referrerPolicy="no-referrer"
               onError={() =>
-                setFailedImages((prev) => ({ ...prev, [imageUrl]: true }))
+                setFailedImages((prev) => ({ ...prev, [displayVisualUrl]: true }))
               }
               className="h-full w-full object-cover select-none"
               style={
@@ -325,16 +451,18 @@ export default function PreviewStage({
               {String(safeIndex + 1).padStart(2, "0")}. {activeScene.beat}
             </span>
             <span className="font-mono tabular-nums text-[#E5E7EB]/75">
-              {activeScene.visual.mode === "video_clip" ? "Klip" : activeScene.visual.motion.replace("_", " ")}
+              {isUploadedVideo
+                ? "Klip Lokal"
+                : activeScene.visual.mode === "video_clip"
+                  ? "Klip"
+                  : activeScene.visual.motion.replace("_", " ")}
             </span>
           </div>
 
           {/* Safe Zone Guides */}
           {safeZone !== "none" && aspect === "9:16" && (
             <div className="pointer-events-none absolute inset-0">
-              {/* Top UI bar zone */}
               <div className="absolute inset-x-0 top-0 h-[11%] border-b border-dashed border-[#F59E0B]/45 bg-[#F59E0B]/[0.04]" />
-              {/* Right action icons zone */}
               <div
                 className={`absolute right-0 bottom-[18%] h-[42%] border-l border-dashed border-[#F59E0B]/45 bg-[#F59E0B]/[0.05] ${
                   safeZone === "tiktok" ? "w-[17%]" : "w-[15%]"
@@ -344,7 +472,6 @@ export default function PreviewStage({
                 <div className="h-5 w-5 rounded-full border border-white/30" />
                 <div className="h-5 w-5 rounded-full border border-white/30" />
               </div>
-              {/* Bottom caption/audio zone */}
               <div
                 className={`absolute inset-x-0 bottom-0 border-t border-dashed border-[#F59E0B]/55 bg-[#F59E0B]/[0.07] px-3 pt-2 ${
                   safeZone === "tiktok"
@@ -371,17 +498,19 @@ export default function PreviewStage({
             </div>
           )}
 
-          {/* Synchronized Karaoke Subtitle Overlay (positioned above safe zone) */}
+          {/* Synchronized Karaoke Subtitle Overlay (uses customized colors, scale & vertical position) */}
           <div
             className={`pointer-events-none absolute inset-x-4 flex justify-center text-center ${
-              aspect === "9:16" ? "bottom-[23%] px-4" : "bottom-[10%] px-10"
+              aspect === "9:16" ? "px-4" : "px-10"
             }`}
+            style={{ bottom: `${subStyle.bottomPct}%` }}
           >
             <p
-              className={`font-display font-bold leading-tight tracking-tight drop-shadow-[0_2px_8px_rgba(0,0,0,0.95)] ${
-                aspect === "9:16" ? "text-lg sm:text-xl" : "text-xl sm:text-2xl"
-              }`}
-              style={{ textWrap: "balance" }}
+              className="font-display font-bold leading-tight tracking-tight drop-shadow-[0_2px_8px_rgba(0,0,0,0.95)]"
+              style={{
+                fontSize: `${computedSubtitlePx}px`,
+                textWrap: "balance",
+              }}
             >
               {visibleChunk.map((wordObj, idx) => {
                 const absIdx = chunkStart + idx;
@@ -391,7 +520,7 @@ export default function PreviewStage({
                     key={`${absIdx}-${wordObj.w}`}
                     className="mx-1 inline-block transition-colors duration-100"
                     style={{
-                      color: isActive ? highlightHex : "#FFFFFF",
+                      color: isActive ? subStyle.highlightHex : subStyle.textHex,
                       transform: isActive ? "scale(1.06)" : "scale(1)",
                     }}
                   >
@@ -406,7 +535,6 @@ export default function PreviewStage({
 
       {/* Transport & Timeline Scrubber */}
       <div className="rounded-xl border border-[#262A34] bg-[#13151A] px-4 py-3">
-        {/* Scene segment track */}
         <div className="mb-2.5 flex items-center gap-1">
           {scenes.map((sc, idx) => {
             const pct = totalDuration > 0 ? (sc.duration_sec / totalDuration) * 100 : 25;
@@ -435,7 +563,6 @@ export default function PreviewStage({
           })}
         </div>
 
-        {/* Range input scrubber for precise seeking */}
         <input
           type="range"
           aria-label="Geser posisi waktu"

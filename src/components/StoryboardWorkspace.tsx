@@ -1,17 +1,20 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
   Check,
   Copy,
   Download,
+  Image as ImageIcon,
   Lock,
+  Mic,
   Pencil,
   Plus,
   Redo2,
   RefreshCw,
   Trash2,
   Undo2,
+  Upload,
   X,
 } from "lucide-react";
 import PreviewStage from "./PreviewStage.tsx";
@@ -20,7 +23,9 @@ import {
   computeManifestHash,
   computeSceneRenderHash,
   estimateWordsFromNarration,
+  getResolvedSubtitleStyle,
   type AspectRatio,
+  type ExportPreset,
   type MotionType,
   type ProjectV1,
   type Scene,
@@ -30,10 +35,19 @@ import {
   generateAssFromProject,
   triggerFileDownload,
 } from "../lib/subtitleExport.ts";
+import {
+  formatFileSize,
+  type ProjectLocalMedia,
+} from "../lib/localMediaStore.ts";
 
 interface StoryboardWorkspaceProps {
   project: ProjectV1;
   allProjects: ProjectV1[];
+  localMedia: ProjectLocalMedia;
+  onSetSceneVisual: (sceneId: string, file: File | null) => void;
+  onSetSceneAudio: (sceneId: string, file: File | null) => void;
+  onSetBgm: (file: File | null) => void;
+  onSetBgmVolume: (volume: number) => void;
   onSwitchProject: (projectId: string) => void;
   onUpdateProject: (updater: (prev: ProjectV1) => ProjectV1) => void;
   onDuplicateProject: (projectId: string) => void;
@@ -43,6 +57,9 @@ interface StoryboardWorkspaceProps {
   onUndo: () => void;
   onRedo: () => void;
 }
+
+const HIGHLIGHT_SWATCHES = ["#F59E0B", "#10B981", "#38BDF8", "#F43F5E", "#FFFFFF"];
+const TEXT_SWATCHES = ["#FFFFFF", "#FEF08A", "#E2E8F0"];
 
 const MOTION_OPTIONS: Array<{ value: MotionType; label: string }> = [
   { value: "zoom_in", label: "Zoom In" },
@@ -55,6 +72,11 @@ const MOTION_OPTIONS: Array<{ value: MotionType; label: string }> = [
 export default function StoryboardWorkspace({
   project,
   allProjects,
+  localMedia,
+  onSetSceneVisual,
+  onSetSceneAudio,
+  onSetBgm,
+  onSetBgmVolume,
   onSwitchProject,
   onUpdateProject,
   onDuplicateProject,
@@ -75,6 +97,8 @@ export default function StoryboardWorkspace({
   const [isRenaming, setIsRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const visualInputRef = useRef<HTMLInputElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
 
   const safeIdx = Math.min(
     Math.max(0, activeSceneIndex),
@@ -488,8 +512,10 @@ export default function StoryboardWorkspace({
         <div className="flex-1 overflow-y-auto p-3 space-y-2 max-h-[320px] lg:max-h-[calc(100vh-260px)]">
           {project.scenes.map((sc, idx) => {
             const isSelected = idx === safeIdx;
-            const thumb = sc.visual.image_url;
-            const showThumb = Boolean(thumb && !failedThumbs[thumb]);
+            const uploadedThumb = localMedia.sceneVisuals[sc.id];
+            const isVideoThumb = uploadedThumb?.kind === "video";
+            const thumb = uploadedThumb?.url ?? sc.visual.image_url;
+            const showThumb = Boolean(!isVideoThumb && thumb && !failedThumbs[thumb]);
             return (
               <div
                 key={sc.id}
@@ -509,7 +535,15 @@ export default function StoryboardWorkspace({
                 }`}
               >
                 <div className="h-16 w-11 shrink-0 overflow-hidden rounded border border-[#2A2E3A] bg-[#0B0C10]">
-                  {showThumb && thumb ? (
+                  {isVideoThumb && thumb ? (
+                    <video
+                      src={thumb}
+                      muted
+                      playsInline
+                      preload="metadata"
+                      className="h-full w-full object-cover"
+                    />
+                  ) : showThumb && thumb ? (
                     <img
                       src={thumb}
                       alt={sc.beat}
@@ -610,6 +644,7 @@ export default function StoryboardWorkspace({
       <main className="flex-1 bg-[#0C0D10] min-w-0">
         <PreviewStage
           project={project}
+          localMedia={localMedia}
           activeSceneIndex={safeIdx}
           onSelectSceneIndex={setActiveSceneIndex}
           aspect={activeAspect}
@@ -686,6 +721,104 @@ export default function StoryboardWorkspace({
                 }
                 className="w-full rounded-lg border border-[#2A2E3A] bg-[#0C0D10] px-3 py-2 text-xs leading-relaxed text-[#F4F5F7] focus:border-[#F59E0B] focus:outline-none"
               />
+            </div>
+
+            {/* Local Media Upload: Image / Short Video + Optional VO Audio */}
+            <div className="space-y-2 rounded-lg border border-[#222630] bg-[#13151A] p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-[#E5E7EB]">
+                  <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" />
+                  <span className="truncate">
+                    {localMedia.sceneVisuals[activeScene.id]
+                      ? localMedia.sceneVisuals[activeScene.id].name
+                      : "Visual Adegan (Lokal)"}
+                  </span>
+                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  <input
+                    ref={visualInputRef}
+                    type="file"
+                    accept="image/*,video/mp4,video/webm,video/quicktime"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] ?? null;
+                      if (file) onSetSceneVisual(activeScene.id, file);
+                      e.target.value = "";
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => visualInputRef.current?.click()}
+                    className="flex items-center gap-1 rounded border border-[#2A2E3A] bg-[#0C0D10] px-2 py-1 text-[10px] font-medium text-[#E5E7EB] hover:border-[#F59E0B]/60 whitespace-nowrap"
+                  >
+                    <Upload className="h-3 w-3" />
+                    {localMedia.sceneVisuals[activeScene.id] ? "Ganti" : "Upload"}
+                  </button>
+                  {localMedia.sceneVisuals[activeScene.id] && (
+                    <button
+                      type="button"
+                      aria-label="Hapus visual lokal"
+                      onClick={() => onSetSceneVisual(activeScene.id, null)}
+                      className="rounded p-1 text-[#8E96A8] hover:text-red-400"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+              {localMedia.sceneVisuals[activeScene.id] && (
+                <p className="font-mono text-[10px] tabular-nums text-[#7C8598]">
+                  {localMedia.sceneVisuals[activeScene.id].kind === "video"
+                    ? "Video klip"
+                    : "Gambar"}{" "}
+                  · {formatFileSize(localMedia.sceneVisuals[activeScene.id].sizeBytes)}
+                </p>
+              )}
+
+              <div className="flex items-center justify-between gap-2 border-t border-[#1E222B] pt-2">
+                <span className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-[#E5E7EB]">
+                  <Mic className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" />
+                  <span className="truncate">
+                    {localMedia.sceneAudios[activeScene.id]
+                      ? localMedia.sceneAudios[activeScene.id].name
+                      : "Audio Voiceover (Opsional)"}
+                  </span>
+                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  <input
+                    ref={audioInputRef}
+                    type="file"
+                    accept="audio/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] ?? null;
+                      if (file) onSetSceneAudio(activeScene.id, file);
+                      e.target.value = "";
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => audioInputRef.current?.click()}
+                    className="flex items-center gap-1 rounded border border-[#2A2E3A] bg-[#0C0D10] px-2 py-1 text-[10px] font-medium text-[#E5E7EB] hover:border-[#F59E0B]/60 whitespace-nowrap"
+                  >
+                    <Upload className="h-3 w-3" />
+                    {localMedia.sceneAudios[activeScene.id] ? "Ganti" : "Upload"}
+                  </button>
+                  {localMedia.sceneAudios[activeScene.id] && (
+                    <button
+                      type="button"
+                      aria-label="Hapus audio voiceover"
+                      onClick={() => onSetSceneAudio(activeScene.id, null)}
+                      className="rounded p-1 text-[#8E96A8] hover:text-red-400"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+              <p className="text-[10px] text-[#7C8598]">
+                File lokal aktif di sesi ini dan otomatis dicampur saat ekspor video.
+              </p>
             </div>
 
             <div>
@@ -791,6 +924,161 @@ export default function StoryboardWorkspace({
               </div>
             )}
 
+            {/* Karaoke Subtitle Style Controls (synced to Preview, Video Export & .ass) */}
+            {(() => {
+              const preset = project.export_presets.presets[activeAspect];
+              const subStyle = getResolvedSubtitleStyle(preset, activeAspect);
+              const patchPreset = (patch: Partial<ExportPreset>) => {
+                onUpdateProject((prev) => ({
+                  ...prev,
+                  export_presets: {
+                    ...prev.export_presets,
+                    presets: {
+                      ...prev.export_presets.presets,
+                      [activeAspect]: {
+                        ...prev.export_presets.presets[activeAspect],
+                        ...patch,
+                      },
+                    },
+                  },
+                }));
+              };
+              return (
+                <div className="border-t border-[#222630] pt-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-[#E5E7EB]">
+                      Gaya Subtitle ({activeAspect})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        patchPreset({
+                          subtitle_highlight_hex: "#F59E0B",
+                          subtitle_text_hex: "#FFFFFF",
+                          subtitle_scale: 1,
+                          subtitle_bottom_pct: activeAspect === "9:16" ? 23 : 10,
+                        })
+                      }
+                      className="text-[10px] text-[#8E96A8] hover:text-[#F4F5F7]"
+                    >
+                      Reset
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-[#9BA3B4]">
+                      <span>Warna Highlight</span>
+                      <span className="font-mono text-[10px] text-[#C5CCD8]">
+                        {subStyle.highlightHex.toUpperCase()}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {HIGHLIGHT_SWATCHES.map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          aria-label={`Highlight ${hex}`}
+                          onClick={() => patchPreset({ subtitle_highlight_hex: hex })}
+                          className={`h-5 w-5 rounded-full border transition-transform ${
+                            subStyle.highlightHex.toLowerCase() === hex.toLowerCase()
+                              ? "border-white scale-110"
+                              : "border-[#343A4A]"
+                          }`}
+                          style={{ backgroundColor: hex }}
+                        />
+                      ))}
+                      <input
+                        type="color"
+                        aria-label="Pilih warna highlight kustom"
+                        value={subStyle.highlightHex}
+                        onChange={(e) =>
+                          patchPreset({ subtitle_highlight_hex: e.target.value })
+                        }
+                        className="ml-auto h-5 w-7 cursor-pointer rounded border border-[#2A2E3A] bg-transparent p-0"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-[#9BA3B4]">
+                      <span>Warna Teks Utama</span>
+                      <span className="font-mono text-[10px] text-[#C5CCD8]">
+                        {subStyle.textHex.toUpperCase()}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {TEXT_SWATCHES.map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          aria-label={`Teks ${hex}`}
+                          onClick={() => patchPreset({ subtitle_text_hex: hex })}
+                          className={`h-5 w-5 rounded-full border transition-transform ${
+                            subStyle.textHex.toLowerCase() === hex.toLowerCase()
+                              ? "border-[#F59E0B] scale-110"
+                              : "border-[#343A4A]"
+                          }`}
+                          style={{ backgroundColor: hex }}
+                        />
+                      ))}
+                      <input
+                        type="color"
+                        aria-label="Pilih warna teks kustom"
+                        value={subStyle.textHex}
+                        onChange={(e) =>
+                          patchPreset({ subtitle_text_hex: e.target.value })
+                        }
+                        className="ml-auto h-5 w-7 cursor-pointer rounded border border-[#2A2E3A] bg-transparent p-0"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <div className="mb-1 flex items-center justify-between text-[11px] text-[#9BA3B4]">
+                        <span>Ukuran</span>
+                        <span className="font-mono text-[10px] tabular-nums text-[#C5CCD8]">
+                          {Math.round(subStyle.scale * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.7}
+                        max={1.5}
+                        step={0.05}
+                        aria-label="Ukuran subtitle"
+                        value={subStyle.scale}
+                        onChange={(e) =>
+                          patchPreset({ subtitle_scale: Number(e.target.value) })
+                        }
+                        className="w-full accent-[#F59E0B]"
+                      />
+                    </div>
+                    <div>
+                      <div className="mb-1 flex items-center justify-between text-[11px] text-[#9BA3B4]">
+                        <span>Posisi Bawah</span>
+                        <span className="font-mono text-[10px] tabular-nums text-[#C5CCD8]">
+                          {Math.round(subStyle.bottomPct)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={5}
+                        max={48}
+                        step={1}
+                        aria-label="Posisi vertikal subtitle dari bawah"
+                        value={subStyle.bottomPct}
+                        onChange={(e) =>
+                          patchPreset({ subtitle_bottom_pct: Number(e.target.value) })
+                        }
+                        className="w-full accent-[#F59E0B]"
+                      />
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* Refine Scene with Gemini */}
             <div className="border-t border-[#222630] pt-4 space-y-2.5">
               <label className="block text-xs font-medium text-[#E5E7EB]">
@@ -836,10 +1124,12 @@ export default function StoryboardWorkspace({
             </span>
           </div>
           <RenderProgressPanel
-            projectId={project.project_id}
+            project={project}
+            localMedia={localMedia}
             aspect={activeAspect}
             manifestHash={currentManifest}
-            sceneCount={project.scenes.length}
+            onSetBgm={onSetBgm}
+            onSetBgmVolume={onSetBgmVolume}
             onRenderCompleted={(doneAspect, doneManifest) => {
               onUpdateProject((prev) => ({
                 ...prev,
