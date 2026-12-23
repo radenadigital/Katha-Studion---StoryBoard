@@ -1,0 +1,84 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #0c0d10;
+    color: #f4f5f7;
+    color-scheme: dark;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes kb-zoom-in {
+  from {
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+  to {
+    transform: scale(1.14) translate3d(0, -1%, 0);
+  }
+}
+
+@keyframes kb-zoom-out {
+  from {
+    transform: scale(1.14) translate3d(0, -1%, 0);
+  }
+  to {
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+@keyframes kb-pan-left {
+  from {
+    transform: scale(1.12) translate3d(3%, 0, 0);
+  }
+  to {
+    transform: scale(1.12) translate3d(-3%, 0, 0);
+  }
+}
+
+@keyframes kb-pan-right {
+  from {
+    transform: scale(1.12) translate3d(-3%, 0, 0);
+  }
+  to {
+    transform: scale(1.12) translate3d(3%, 0, 0);
+  }
+}
+
+/* Custom subtle scrollbars for dark studio panes */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2a2e39;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3b4150;
+}
