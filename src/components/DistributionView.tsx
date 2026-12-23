@@ -97,7 +97,17 @@ export default function DistributionView({
     setImportSuccess(false);
     try {
       const parsedRaw = JSON.parse(importText);
-      const checked = ProjectV1Schema.safeParse(parsedRaw);
+      const normalizedRaw =
+        parsedRaw &&
+        typeof parsedRaw === "object" &&
+        "style_bible" in parsedRaw &&
+        !("visual_guide" in parsedRaw)
+          ? (() => {
+              const { style_bible, ...rest } = parsedRaw as Record<string, unknown>;
+              return { ...rest, visual_guide: style_bible };
+            })()
+          : parsedRaw;
+      const checked = ProjectV1Schema.safeParse(normalizedRaw);
       if (!checked.success) {
         setImportError(
           checked.error.issues

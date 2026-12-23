@@ -1,4 +1,4 @@
-.PHONY: help build up down logs-render logs-asset logs-all smoke ps migrate check-infra seed e2e clean-demo reset-demo
+.PHONY: help build up down logs-render logs-asset logs-all smoke ps migrate check-infra seed e2e clean-demo reset-demo credits-check sweep-credits-dry sweep-credits-apply
 
 -include .env.local
 
@@ -16,6 +16,10 @@ E2E_POLL_MS ?= 2500
 E2E_TIMEOUT_MS ?= 180000
 E2E_WEBHOOK_URL ?= http://host.docker.internal:3000/api/webhooks/render
 E2E_AUTH_TOKEN ?=
+SEED_OWNER_ID ?= dev_user_001
+SWEEP_STALE_MINUTES ?= 30
+SWEEP_ACTIVE_JOB_STALE_MINUTES ?= 45
+SWEEP_LIMIT ?= 100
 
 help:
 	@echo "Target tersedia:"
@@ -31,8 +35,11 @@ help:
 	@echo "  make logs-asset  - Pantau log asset-worker"
 	@echo "  make logs-all    - Pantau log kedua worker"
 	@echo "  make smoke       - Jalankan smoke test ledger kredit"
-	@echo "  make e2e         - Jalankan verifikasi E2E aset + render untuk prj_demo_001"
-	@echo "  make ps          - Cek status & healthcheck container"
+	@echo "  make e2e           - Jalankan verifikasi E2E aset + render untuk prj_demo_001"
+	@echo "  make credits-check       - Cek saldo wallet, reservasi aktif, & ledger terakhir"
+	@echo "  make sweep-credits-dry   - Deteksi reservasi kredit stale tanpa refund"
+	@echo "  make sweep-credits-apply - Refund reservasi kredit stale yang lolos guard"
+	@echo "  make ps                  - Cek status & healthcheck container"
 
 build:
 	npm run build
@@ -177,6 +184,33 @@ reset-demo:
 		ALLOW_NON_DEMO="$${ALLOW_NON_DEMO:-0}"; \
 	$(MAKE) seed DATABASE_URL="$(DATABASE_URL)"; \
 	echo "[reset-demo] Selesai."
+
+credits-check:
+	@command -v psql >/dev/null 2>&1 || { echo "[credits-check] Error: psql belum terpasang."; exit 1; }
+	@echo "[credits-check] Wallet ($(SEED_OWNER_ID)):"
+	@printf '%s\n' \
+		"SELECT owner_id, balance_credits, reserved_credits, (balance_credits - reserved_credits) AS available_credits, updated_at FROM credit_wallets WHERE owner_id = :'owner_id';" \
+	| psql "$(DATABASE_URL)" -v ON_ERROR_STOP=1 -v owner_id="$(SEED_OWNER_ID)"
+	@echo "[credits-check] Reservasi aktif (project_id=$(E2E_PROJECT_ID)):"
+	@printf '%s\n' \
+		"SELECT reservation_key, job_id, amount_credits, status, reason, created_at FROM credit_reservations WHERE owner_id = :'owner_id' AND (status = 'reserved' OR project_id = :'project_id') ORDER BY created_at DESC LIMIT 20;" \
+	| psql "$(DATABASE_URL)" -v ON_ERROR_STOP=1 -v owner_id="$(SEED_OWNER_ID)" -v project_id="$(E2E_PROJECT_ID)"
+	@echo "[credits-check] Mutasi ledger terakhir:"
+	@printf '%s\n' \
+		"SELECT entry_id, reservation_key, entry_type, delta_balance, delta_reserved, balance_after, reserved_after, created_at FROM credit_ledger WHERE owner_id = :'owner_id' ORDER BY entry_id DESC LIMIT 20;" \
+	| psql "$(DATABASE_URL)" -v ON_ERROR_STOP=1 -v owner_id="$(SEED_OWNER_ID)"
+
+sweep-credits-dry: check-infra
+	SWEEP_STALE_MINUTES="$(SWEEP_STALE_MINUTES)" \
+	SWEEP_ACTIVE_JOB_STALE_MINUTES="$(SWEEP_ACTIVE_JOB_STALE_MINUTES)" \
+	SWEEP_LIMIT="$(SWEEP_LIMIT)" \
+	npx tsx scripts/sweepStaleReservations.ts
+
+sweep-credits-apply: check-infra
+	SWEEP_STALE_MINUTES="$(SWEEP_STALE_MINUTES)" \
+	SWEEP_ACTIVE_JOB_STALE_MINUTES="$(SWEEP_ACTIVE_JOB_STALE_MINUTES)" \
+	SWEEP_LIMIT="$(SWEEP_LIMIT)" \
+	npx tsx scripts/sweepStaleReservations.ts --apply
 
 logs-render:
 	docker compose logs -f render-worker

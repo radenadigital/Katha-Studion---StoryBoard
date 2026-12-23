@@ -6,11 +6,16 @@ import {
   Copy,
   Download,
   Lock,
+  Pencil,
   Plus,
+  Redo2,
   RefreshCw,
   Trash2,
+  Undo2,
+  X,
 } from "lucide-react";
 import PreviewStage from "./PreviewStage.tsx";
+import RenderProgressPanel from "./RenderProgressPanel.tsx";
 import {
   computeManifestHash,
   computeSceneRenderHash,
@@ -31,6 +36,12 @@ interface StoryboardWorkspaceProps {
   allProjects: ProjectV1[];
   onSwitchProject: (projectId: string) => void;
   onUpdateProject: (updater: (prev: ProjectV1) => ProjectV1) => void;
+  onDuplicateProject: (projectId: string) => void;
+  onDeleteProject: (projectId: string) => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
 }
 
 const MOTION_OPTIONS: Array<{ value: MotionType; label: string }> = [
@@ -46,6 +57,12 @@ export default function StoryboardWorkspace({
   allProjects,
   onSwitchProject,
   onUpdateProject,
+  onDuplicateProject,
+  onDeleteProject,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
 }: StoryboardWorkspaceProps) {
   const [activeSceneIndex, setActiveSceneIndex] = useState(0);
   const [refineInstruction, setRefineInstruction] = useState(
@@ -55,6 +72,9 @@ export default function StoryboardWorkspace({
   const [refineError, setRefineError] = useState<string | null>(null);
   const [justMarkedRendered, setJustMarkedRendered] = useState(false);
   const [failedThumbs, setFailedThumbs] = useState<Record<string, boolean>>({});
+  const [isRenaming, setIsRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
 
   const safeIdx = Math.min(
     Math.max(0, activeSceneIndex),
@@ -293,6 +313,8 @@ export default function StoryboardWorkspace({
               onChange={(e) => {
                 onSwitchProject(e.target.value);
                 setActiveSceneIndex(0);
+                setIsRenaming(false);
+                setConfirmingDelete(false);
               }}
               className="w-full rounded-lg border border-[#2A2E3A] bg-[#161920] px-2.5 py-1.5 text-xs font-medium text-[#F4F5F7] focus:border-[#F59E0B] focus:outline-none"
             >
@@ -304,12 +326,143 @@ export default function StoryboardWorkspace({
             </select>
           )}
           <div>
-            <h1 className="font-display text-sm font-semibold leading-snug text-[#F4F5F7]">
-              {project.title}
-            </h1>
+            {isRenaming ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const trimmed = renameDraft.trim();
+                  if (trimmed && trimmed !== project.title) {
+                    onUpdateProject((prev) => ({ ...prev, title: trimmed }));
+                  }
+                  setIsRenaming(false);
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  maxLength={120}
+                  aria-label="Ubah judul proyek"
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") setIsRenaming(false);
+                  }}
+                  className="min-w-0 flex-1 rounded-md border border-[#F59E0B]/60 bg-[#0C0D10] px-2 py-1 text-xs font-medium text-[#F4F5F7] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  aria-label="Simpan judul"
+                  className="rounded p-1 text-emerald-400 hover:bg-[#191D26]"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Batal ubah judul"
+                  onClick={() => setIsRenaming(false)}
+                  className="rounded p-1 text-[#8E96A8] hover:bg-[#191D26] hover:text-[#F4F5F7]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </form>
+            ) : (
+              <h1 className="font-display text-sm font-semibold leading-snug text-[#F4F5F7]">
+                {project.title}
+              </h1>
+            )}
             <p className="mt-1 text-xs text-[#8E96A8] tabular-nums">
               {project.genre} · {project.scenes.length} adegan · {totalDuration}s
             </p>
+          </div>
+          <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#1E222B]">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                aria-label="Undo (Ctrl+Z)"
+                title="Undo (Ctrl+Z)"
+                disabled={!canUndo}
+                onClick={onUndo}
+                className="rounded p-1 text-[#8E96A8] hover:bg-[#191D26] hover:text-[#F4F5F7] disabled:opacity-30 transition-colors"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Redo (Ctrl+Shift+Z)"
+                title="Redo (Ctrl+Shift+Z)"
+                disabled={!canRedo}
+                onClick={onRedo}
+                className="rounded p-1 text-[#8E96A8] hover:bg-[#191D26] hover:text-[#F4F5F7] disabled:opacity-30 transition-colors"
+              >
+                <Redo2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="flex items-center gap-1">
+              {confirmingDelete ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDeleteProject(project.project_id);
+                      setConfirmingDelete(false);
+                      setActiveSceneIndex(0);
+                    }}
+                    className="rounded bg-red-500/20 px-2 py-0.5 text-[10px] font-semibold text-red-300 hover:bg-red-500/30 whitespace-nowrap"
+                  >
+                    Hapus?
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingDelete(false)}
+                    className="rounded px-1.5 py-0.5 text-[10px] text-[#8E96A8] hover:text-[#F4F5F7] whitespace-nowrap"
+                  >
+                    Batal
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    aria-label="Ubah nama proyek"
+                    title="Ubah nama proyek"
+                    onClick={() => {
+                      setRenameDraft(project.title);
+                      setIsRenaming(true);
+                    }}
+                    className="rounded p-1 text-[#8E96A8] hover:bg-[#191D26] hover:text-[#F4F5F7] transition-colors"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Duplikat proyek"
+                    title="Duplikat proyek"
+                    onClick={() => {
+                      onDuplicateProject(project.project_id);
+                      setActiveSceneIndex(0);
+                    }}
+                    className="rounded p-1 text-[#8E96A8] hover:bg-[#191D26] hover:text-[#F4F5F7] transition-colors"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Hapus proyek"
+                    title={
+                      allProjects.length <= 1
+                        ? "Minimal 1 proyek harus tersisa"
+                        : "Hapus proyek"
+                    }
+                    disabled={allProjects.length <= 1}
+                    onClick={() => setConfirmingDelete(true)}
+                    className="rounded p-1 text-[#8E96A8] hover:bg-[#191D26] hover:text-red-400 disabled:opacity-30 transition-colors"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              )}
+            </div>
           </div>
           <div className="flex items-center justify-between text-[11px] pt-1 border-t border-[#1E222B]">
             <span className="text-[#8E96A8]">Export {activeAspect}</span>
@@ -682,6 +835,22 @@ export default function StoryboardWorkspace({
               {pendingCount} / {project.scenes.length} adegan
             </span>
           </div>
+          <RenderProgressPanel
+            projectId={project.project_id}
+            aspect={activeAspect}
+            manifestHash={currentManifest}
+            sceneCount={project.scenes.length}
+            onRenderCompleted={(doneAspect, doneManifest) => {
+              onUpdateProject((prev) => ({
+                ...prev,
+                last_rendered_manifest: {
+                  ...prev.last_rendered_manifest,
+                  [doneAspect]: doneManifest,
+                },
+                scenes: prev.scenes.map((s) => ({ ...s, asset_status: "ready" })),
+              }));
+            }}
+          />
           <div className="grid grid-cols-2 gap-2 pt-1">
             <button
               type="button"

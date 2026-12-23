@@ -176,6 +176,72 @@ export const RefineSceneRequestSchema = z.object({
 });
 export type RefineSceneRequest = z.infer<typeof RefineSceneRequestSchema>;
 
+export const RenderJobStateSchema = z.enum([
+  "idle",
+  "waiting_backend",
+  "queued",
+  "processing",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+export type RenderJobState = z.infer<typeof RenderJobStateSchema>;
+
+export const SafeHttpUrlSchema = z
+  .string()
+  .url()
+  .refine((val) => {
+    try {
+      const u = new URL(val);
+      return u.protocol === "https:" || u.protocol === "http:";
+    } catch {
+      return false;
+    }
+  }, "URL harus menggunakan protokol http atau https.");
+
+export const RenderJobSnapshotSchema = z.object({
+  job_id: z.string().min(1).max(120),
+  project_id: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/),
+  aspect: AspectRatioSchema,
+  manifest_hash: z.string().max(64).default(""),
+  state: RenderJobStateSchema,
+  progress_pct: z.number().min(0).max(100),
+  stage_label: z.string().max(160).default(""),
+  completed_scenes: z.number().int().min(0).default(0),
+  total_scenes: z.number().int().min(0).default(0),
+  output_url: SafeHttpUrlSchema.nullable().default(null),
+  error_message: z.string().max(400).nullable().default(null),
+  is_stale: z.boolean().default(false),
+  updated_at: z.string(),
+});
+export type RenderJobSnapshot = z.infer<typeof RenderJobSnapshotSchema>;
+
+export const StartRenderRequestSchema = z.object({
+  project_id: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/),
+  aspect: AspectRatioSchema,
+  manifest_hash: z.string().min(1).max(64),
+  scene_count: z.number().int().min(1).max(200),
+  force: z.boolean().optional().default(false),
+});
+export type StartRenderRequest = z.infer<typeof StartRenderRequestSchema>;
+
+export const RenderWebhookPayloadSchema = z.object({
+  job_id: z.string().min(1).max(120),
+  project_id: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/),
+  aspect: AspectRatioSchema.default("9:16"),
+  manifest_hash: z.string().max(64).optional().default(""),
+  state: z.enum(["queued", "processing", "completed", "failed", "cancelled"]),
+  progress_pct: z.number().min(0).max(100).optional(),
+  stage_label: z.string().max(160).optional().default(""),
+  completed_scenes: z.number().int().min(0).optional().default(0),
+  total_scenes: z.number().int().min(0).optional().default(0),
+  output_url: SafeHttpUrlSchema.nullable().optional().default(null),
+  error_message: z.string().max(400).nullable().optional().default(null),
+  is_stale: z.boolean().optional().default(false),
+  updated_at: z.string().optional(),
+});
+export type RenderWebhookPayload = z.infer<typeof RenderWebhookPayloadSchema>;
+
 /**
  * Deterministic 16-hex digest (FNV-1a 64-bit split) so browser and server
  * compute identical render_hash & manifest_hash without Node-only crypto imports.
